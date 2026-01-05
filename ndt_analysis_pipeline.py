@@ -4,6 +4,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from pathlib import Path
 import scipy.stats as st
+from scipy.special import digamma
+from scipy.optimize import root_scalar
 
 # ==============================================
 # CONFIGURAÇÃO GERAL
@@ -140,38 +142,48 @@ print(f"Gráficos exploratórios salvos em: {EXPLORATORY_DIR.resolve()}")
 # ==============================================
 PSEUDO_M = 100
 
-def mle_gamma_gamma(data):
+def mle_gamma(data):
     data = data[data > 0]
-    logy = np.log(data)
-    m, v = np.mean(logy), np.var(logy)
-    a = 1.0 / (np.exp(v) - 1)
-    b = a
-    c = np.mean(data)/b
-    return {'alpha1': a, 'alpha2': b, 'theta': c}
+    n = len(data)
 
+    ybar = np.mean(data)
+    logybar = np.mean(np.log(data))
+
+    # equação do MLE para k
+    def score_eq(k):
+        return np.log(k) - digamma(k) - (np.log(ybar) - logybar)
+
+    # resolver numericamente
+    sol = root_scalar(score_eq, bracket=[1e-6, 1e3], method='bisect')
+    k_hat = sol.root
+
+    beta_hat = k_hat / ybar
+
+    return {
+        'k_MLE': k_hat,
+        'beta_MLE': beta_hat
+    }
 
 def mle_normal(data):
     mu = np.mean(data)
-    sigma2 = np.var(data, ddof=1)
+    sigma2 = np.var(data, ddof=0)
     return {'mu': mu, 'sigma2': sigma2}
 
-def mle_beta_binomial(loss_percent):
-    p = np.clip(loss_percent/100, 0, 1)
-    x = (p * PSEUDO_M).astype(int)
-    n = PSEUDO_M
-    mean_p = np.mean(p)
-    var_p = np.var(p)
-    common = mean_p*(1-mean_p)/var_p - 1
-    alpha = mean_p * common
-    beta = (1-mean_p) * common
-    return {'alpha': alpha, 'beta': beta, 'n': n}
+def mle_binomial(loss_percent, n_packets=1000):
+    p = np.clip(loss_percent / 100, 0, 1)
+    x = np.round(p * n_packets)
+    x_tot = np.sum(x)
+    n_tot = len(p) * n_packets
+
+    p_hat = x_tot / n_tot
+    return {'p_MLE': p_hat}
 
 models = {}
 for col in ['download_throughput_bps','upload_throughput_bps']:
-    models[col] = mle_gamma_gamma(df[col])
+    models[col] = mle_gamma(df[col])
 for col in ['rtt_download_sec','rtt_upload_sec']:
     models[col] = mle_normal(df[col])
-models['packet_loss_percent'] = mle_beta_binomial(df['packet_loss_percent'])
+models['packet_loss_percent'] = mle_binomial(df['packet_loss_percent'])
 
 # Organizando MLE em DataFrame
 mle_df = pd.DataFrame(models).T.round(3)
@@ -197,18 +209,14 @@ def bayes_beta_binomial(data):
     betaN = beta0 + np.sum(n - x)
     return {'alphaN': alphaN, 'betaN': betaN}
 
-def bayes_gamma_gamma(data, alpha0=2, beta0=1, k0=2, theta0=1):
-    # Modelo Gama-Gama: prior e posterior conjugadas
+def bayes_gamma(data, k_fixed, a0=1, b0=1):
+    data = data[data > 0]
     n = len(data)
-    xbar = np.mean(data)
 
-    # Atualização dos parâmetros (usando forma padrão Gama-Gama conjugada)
-    alphaN = alpha0 + n * k0
-    betaN = beta0 + np.sum(data) / theta0
-    kN = k0 + n
-    thetaN = (theta0 * np.sum(data)) / (theta0 * np.sum(data) + k0 * beta0)
+    an = a0 + n * k_fixed
+    bn = b0 + np.sum(data)
 
-    return {'alphaN': alphaN, 'betaN': betaN, 'kN': kN, 'thetaN': thetaN}
+    return {'an': an, 'bn': bn}
 
 # Executa inferência para todas as métricas
 bayes_results = {}
@@ -219,7 +227,8 @@ bayes_results['packet_loss_percent'] = bayes_beta_binomial(df['packet_loss_perce
 
 # Modelo Bayesiano para throughput (download e upload)
 for col in ['download_throughput_bps', 'upload_throughput_bps']:
-    bayes_results[col] = bayes_gamma_gamma(df[col])
+    k_hat = models[col]['k_MLE']
+    bayes_results[col] = bayes_gamma(df[col], k_hat)
 
 bayes_df = pd.DataFrame(bayes_results).T.round(3)
 
@@ -251,14 +260,16 @@ for col in ['download_throughput_bps', 'upload_throughput_bps']:
     
     # Média e variância preditiva aproximadas (Gamma-Gamma)
     # Usando média e variância da Gamma marginal
-    alphaN = post['alphaN']
-    thetaN = post['thetaN']
-    if alphaN > 2:
-        pred_mean = alphaN * thetaN
-        pred_var = alphaN * thetaN**2
-    elif alphaN > 1:
-        pred_mean = alphaN * thetaN
-        pred_var = np.nan  # Variância infinita se alphaN <=2
+    an = post['an']
+    bn = post['bn']
+    k = models[col]['k_MLE']
+
+    if an > 2:
+        pred_mean = k * bn / (an - 1)
+        pred_var = k * (k + an - 1) * bn**2 / ((an - 1)**2 * (an - 2))
+    elif an > 1:
+        pred_mean = k * bn / (an - 1)
+        pred_var = np.nan
     else:
         pred_mean = np.nan
         pred_var = np.nan
@@ -343,23 +354,25 @@ for col in ['download_throughput_bps','upload_throughput_bps',
         pdf = st.norm.pdf(x, mu, sigma)
         plt.plot(x, pdf, 'r-', lw=2, label=f'Normal MLE (μ={mu:.3f}, σ={sigma:.3f})')
 
-    elif 'throughput' in col:  # Modelo Gama-Gama (approx Gamma)
-        a = models[col]['alpha1']
-        b = models[col]['alpha2']
-        c = models[col]['theta']
-        # Aproximação pela PDF Gamma composta
-        pdf = st.gamma.pdf(x, a, scale=c)
-        plt.plot(x, pdf, 'r-', lw=2, label=f'Gamma-Gamma MLE (a={a:.2f}, c={c:.2f})')
+    elif 'throughput' in col:
+        k = models[col]['k_MLE']
+        beta = models[col]['beta_MLE']
+        scale = 1 / beta
 
-    elif 'packet_loss' in col:  # Modelo Beta-Binomial
-        alpha = models[col]['alpha']
-        beta = models[col]['beta']
-        n = models[col]['n']
-        # PMF discreta (converte percent para k/n)
+        pdf = st.gamma.pdf(x, a=k, scale=scale)
+        plt.plot(x, pdf, 'r-', lw=2,
+             label=f'Gamma MLE (k={k:.2f}, β={beta:.4f})')
+    
+    elif 'packet_loss' in col:
+        p = models[col]['p_MLE']
+        n = 1000
+
         k = np.arange(0, n+1)
-        pmf = st.betabinom.pmf(k, n, alpha, beta)
+        pmf = st.binom.pmf(k, n, p)
         k_percent = 100 * k / n
-        plt.plot(k_percent, pmf, 'r-', lw=2, label=f'Beta-Binomial MLE (α={alpha:.2f}, β={beta:.2f})')
+
+        plt.plot(k_percent, pmf, 'r-', lw=2,
+             label=f'Binomial MLE (p={p:.4f})')
 
     plt.title(f"Avaliação do Ajuste - {col}")
     plt.xlabel(col)
@@ -376,11 +389,15 @@ for col in ['download_throughput_bps','upload_throughput_bps',
     if 'rtt' in col:
         st.probplot(data, dist=st.norm, sparams=(mu, sigma), plot=plt)
     elif 'throughput' in col:
-        st.probplot(data, dist=st.gamma, sparams=(a, 0, c), plot=plt)
+        st.probplot(
+            data,
+            dist=st.gamma,
+            sparams=(k, 0, scale),
+            plot=plt
+        )
     elif 'packet_loss' in col:
-        # QQ plot para Beta-Binomial é aproximado via Beta
-        p = data / 100
-        st.probplot(p, dist=st.beta, sparams=(alpha, beta), plot=plt)
+        plt.text(0.1, 0.5, 'QQ-plot não aplicável\npara Binomial',
+             transform=plt.gca().transAxes)
 
     plt.title(f"QQ Plot - {col}")
     plt.tight_layout()
@@ -435,3 +452,140 @@ with open(OUTPUT_FILE, 'w') as f:
 
 
 print(f"Resultados completos salvos em {OUTPUT_FILE.resolve()}")
+
+# ==============================================
+# SEÇÃO 6 — TESTES DE HIPÓTESE (LRT)
+# ==============================================
+
+from scipy.stats import chi2
+
+ALPHA = 0.05
+
+# ----------------------------------------------
+# Seleção dos dois clientes (já definidos antes)
+# ----------------------------------------------
+client_A = client_high
+client_B = client_low
+
+df_A = df[df['client'] == client_A]
+df_B = df[df['client'] == client_B]
+
+print(f"\nTeste LRT entre clientes: {client_A} (A) vs {client_B} (B)")
+
+# ==============================================
+# 6.1 LRT — MODELO GAMA–GAMA (THROUGHPUT)
+# ==============================================
+def lrt_gamma_gamma(data_A, data_B, k):
+    yA = data_A[data_A > 0]
+    yB = data_B[data_B > 0]
+
+    nA = len(yA)
+    nB = len(yB)
+
+    ybarA = np.mean(yA)
+    ybarB = np.mean(yB)
+    ybar = (nA * ybarA + nB * ybarB) / (nA + nB)
+
+    # Estatística do teste (forma fechada do enunciado)
+    W = 2 * k * (
+        nA * np.log(ybar / ybarA) +
+        nB * np.log(ybar / ybarB)
+    )
+
+    chi2_crit = chi2.ppf(1 - ALPHA, df=1)
+    reject = W > chi2_crit
+
+    return {
+        'nA': nA,
+        'nB': nB,
+        'Ybar_A': ybarA,
+        'Ybar_B': ybarB,
+        'Ybar_pooled': ybar,
+        'k_MLE': k,
+        'W_obs': W,
+        'Chi2_crit': chi2_crit,
+        'Reject_H0': reject
+    }
+
+# Executa teste para download throughput
+k_download = models['download_throughput_bps']['k_MLE']
+lrt_download = lrt_gamma_gamma(
+    df_A['download_throughput_bps'].values,
+    df_B['download_throughput_bps'].values,
+    k_download
+)
+
+# ==============================================
+# 6.2 LRT — MODELO NORMAL–NORMAL (RTT)
+# ==============================================
+def lrt_normal_normal(data_A, data_B, sigma2):
+    yA = np.asarray(data_A)
+    yB = np.asarray(data_B)
+
+    nA = len(yA)
+    nB = len(yB)
+
+    if nA < 2 or nB < 2:
+        raise ValueError("Cada grupo precisa de pelo menos 2 observações")
+
+    if sigma2 <= 0:
+        raise ValueError("Variância sigma² deve ser positiva")
+
+    ybarA = np.mean(yA)
+    ybarB = np.mean(yB)
+
+    W = (nA * nB / (nA + nB)) * ((ybarA - ybarB) ** 2) / sigma2
+
+    chi2_crit = chi2.ppf(1 - ALPHA, df=1)
+
+    return {
+        'nA': nA,
+        'nB': nB,
+        'Ybar_A': ybarA,
+        'Ybar_B': ybarB,
+        'sigma2_MLE': sigma2,
+        'W_obs': W,
+        'Chi2_crit': chi2_crit,
+        'Reject_H0': W > chi2_crit
+    }
+
+
+# Usa variância MLE global (conforme especificação do projeto)
+sigma2_rtt = models['rtt_download_sec']['sigma2']
+
+lrt_rtt = lrt_normal_normal(
+    df_A['rtt_download_sec'].values,
+    df_B['rtt_download_sec'].values,
+    sigma2_rtt
+)
+
+# ==============================================
+# RESULTADOS ORGANIZADOS
+# ==============================================
+lrt_results = {
+    'Throughput_Download_Gamma_Gamma': lrt_download,
+    'RTT_Download_Normal_Normal': lrt_rtt
+}
+
+lrt_df = pd.DataFrame(lrt_results).T.round(4)
+
+print("\n=== RESULTADOS LRT — SEÇÃO 6 ===")
+print(lrt_df)
+
+# ==============================================
+# SALVAR NO RELATÓRIO
+# ==============================================
+with open(OUTPUT_FILE, 'a') as f:
+    f.write("\n\n=== TESTES DE HIPÓTESE (LRT) ===\n\n")
+    f.write(f"Clientes comparados: {client_A} (A) vs {client_B} (B)\n")
+    f.write(f"Nível de significância: alpha = {ALPHA}\n\n")
+
+    f.write("=== LRT — Gamma–Gamma (Throughput Download) ===\n")
+    f.write(pd.Series(lrt_download).to_string())
+    f.write("\n\n")
+
+    f.write("=== LRT — Normal–Normal (RTT Download) ===\n")
+    f.write(pd.Series(lrt_rtt).to_string())
+    f.write("\n")
+
+print("\nTestes de hipótese da Seção 6 executados com sucesso.")
